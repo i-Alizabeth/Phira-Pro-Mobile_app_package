@@ -1,0 +1,4 @@
+// Generated from version.json by scripts/version.py sync. Do not edit.
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 100
+PHIRA_PRO_VERSION = 0.1.0

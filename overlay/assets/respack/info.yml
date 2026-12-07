@@ -1,0 +1,9 @@
+name: "Phigros"
+author: "i-Alizabeth"
+description: "Rrhar'il 异象风音符（青 Tap / 米白 Drag / 红 Flick / 白线 Hold）+ 官方打击音效；Perfect 橙、Good 蓝"
+hitFx: [8, 8]
+hitFxScale: 0.85
+holdAtlas: [195, 197]
+holdAtlasMH: [195, 197]
+colorPerfect: 0xffa33c
+colorGood: 0xb4e1ff

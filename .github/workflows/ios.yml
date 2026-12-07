@@ -1,0 +1,109 @@
+name: Build iOS IPA
+
+# 只推很小的 overlay 分支；上游源码由 CI 自己从 Phira-Pro 仓库拉取，再叠加本地改动。
+on:
+  workflow_dispatch:
+  push:
+    branches: [ ios-overlay ]
+
+jobs:
+  ipa:
+    name: Unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 180
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch upstream source (Phira Pro 0.8.2-pro.16)
+        run: |
+          git clone --depth 1 --branch v0.8.2-pro.16 https://github.com/Phira-Pro/Phira-Pro.git src
+          cd src && git log --oneline -1
+
+      - name: Apply custom overlay
+        run: |
+          rsync -a --exclude='.git' overlay/ src/
+          cd src && git status --short | head -40
+
+      - name: Verify versions
+        working-directory: src
+        run: |
+          python scripts/version.py check
+          python scripts/version.py show
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Setup Rust toolchain
+        working-directory: src
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/target/xcode
+            src/prpr-avc/static-lib
+          key: ios-${{ runner.os }}-${{ hashFiles('src/Cargo.lock', 'src/prpr-avc/ffmpeg-version') }}
+          restore-keys: ios-${{ runner.os }}-
+
+      - name: Point cargo at Xcode's iOS linker
+        run: echo "CARGO_TARGET_AARCH64_APPLE_IOS_LINKER=$(xcrun --sdk iphoneos --find clang)" >> "$GITHUB_ENV"
+
+      - name: Build (unsigned)
+        working-directory: src
+        run: |
+          xcodebuild \
+            -project phira.xcodeproj \
+            -scheme phira \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PRODUCT_BUNDLE_IDENTIFIER=org.flos.phirapro \
+            build
+
+      - name: Package IPA
+        working-directory: src
+        run: |
+          set -euo pipefail
+          APP="$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n1)"
+          test -n "$APP" || { echo "no .app produced"; exit 1; }
+          test -f "$APP/phira-main" || { echo "$APP/phira-main missing"; exit 1; }
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          test "$BUNDLE_ID" = org.flos.phirapro || { echo "Unexpected Bundle ID: $BUNDLE_ID"; exit 1; }
+
+          VERSION="$(python scripts/version.py show --field pro_version)"
+          IOS_VERSION="$(python scripts/version.py show --field ios_version)"
+          BUILD_NUMBER="$(python scripts/version.py show --field build_number)"
+          echo "version=$VERSION ios=$IOS_VERSION build=$BUILD_NUMBER"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")" = "$IOS_VERSION" || { echo "Unexpected iOS version"; exit 1; }
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" = "$BUILD_NUMBER" || { echo "Unexpected iOS build number"; exit 1; }
+
+          rm -rf out
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry "PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa" Payload)
+          ls -lh "out/PhiraPro-v${VERSION}-ios-arm64-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhiraPro-ios-unsigned-ipa
+          path: src/out/PhiraPro-v*-ios-arm64-unsigned.ipa
+          if-no-files-found: error

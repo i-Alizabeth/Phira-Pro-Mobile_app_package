@@ -1,0 +1,2478 @@
+//! Judgement system
+
+use crate::{
+    config::{Config, JudgeAlgorithm, JudgeWindows, Mods},
+    core::{BadNote, Chart, NoteKind, Point, Resource, Vector, NOTE_HIT_RATIO_BASE},
+    ext::{get_viewport, NotNanExt},
+};
+use macroquad::prelude::{
+    utils::{register_input_subscriber, repeat_all_miniquad_input},
+    *,
+};
+use miniquad::{EventHandler, MouseButton};
+use once_cell::sync::Lazy;
+use sasa::{PlaySfxParams, Sfx};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    mem,
+    num::FpCategory,
+};
+
+pub const FLICK_SPEED_THRESHOLD: f32 = 0.8;
+mod phigros;
+#[cfg(test)]
+#[path = "judge/rpe_next_tests.rs"]
+mod rpe_next_tests;
+#[cfg(test)]
+#[path = "judge/stationary_tests.rs"]
+mod stationary_tests;
+mod touch_frame;
+/// Perfect+（Perfect+）的默认窗口。比 Perfect 更严格，且不参与准确率/分数计算。
+pub const LIMIT_PERFECT_PLUS: f64 = 0.016;
+pub const LIMIT_PERFECT: f64 = 0.08;
+pub const LIMIT_GOOD: f64 = 0.16;
+pub const LIMIT_BAD: f64 = 0.22;
+pub const UP_TOLERANCE: f64 = 0.05;
+pub const DIST_FACTOR: f64 = 0.2;
+/// Horizontal hit tolerance shared by input matching and note diagnostics.
+pub const X_DIFF_MAX: f64 = 0.21 / (16. / 9.) * 2.;
+/// 结算判定分布图的桶数。
+pub const HIST_BUCKETS: usize = 21;
+/// 结算判定分布图的半宽（毫秒）：横轴覆盖 -HIST_MAX_MS .. +HIST_MAX_MS。
+pub const HIST_MAX_MS: f64 = 200.;
+
+#[derive(Debug, Clone)]
+pub enum HitSound {
+    None,
+    Click,
+    Flick,
+    Drag,
+    Custom(String),
+}
+
+impl HitSound {
+    pub fn play(&self, res: &mut Resource) {
+        if res.config.has_mod(Mods::PERFECT_SOUND) || (res.config.practice_active && res.config.practice.correct_sound) {
+            return;
+        }
+        self.play_chart_cue(res);
+    }
+
+    fn play_chart_cue(&self, res: &mut Resource) {
+        match self {
+            HitSound::None => {}
+            HitSound::Click => play_sfx(&mut res.sfx_click, &res.config),
+            HitSound::Flick => play_sfx(&mut res.sfx_flick, &res.config),
+            HitSound::Drag => play_sfx(&mut res.sfx_drag, &res.config),
+            HitSound::Custom(s) => {
+                if let Some(sfx) = res.extra_sfxs.get_mut(s) {
+                    play_sfx(sfx, &res.config);
+                }
+            }
+        }
+    }
+
+    pub fn default_from_kind(kind: &NoteKind) -> Self {
+        match kind {
+            NoteKind::Click => HitSound::Click,
+            NoteKind::Flick => HitSound::Flick,
+            NoteKind::Drag => HitSound::Drag,
+            NoteKind::Hold { .. } => HitSound::Click,
+        }
+    }
+}
+
+pub fn play_sfx(sfx: &mut Sfx, config: &Config) {
+    if config.volume_sfx <= 1e-2 {
+        return;
+    }
+    let _ = sfx.play(PlaySfxParams {
+        amplifier: config.volume_sfx,
+    });
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "ios")))]
+fn get_uptime() -> f64 {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let ret = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    assert!(ret == 0);
+    time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9
+}
+
+#[cfg(target_os = "ios")]
+fn get_uptime() -> f64 {
+    objc2_foundation::NSProcessInfo::processInfo().systemUptime()
+}
+
+#[cfg(target_os = "windows")]
+fn get_uptime() -> f64 {
+    miniquad::native::windows::get_uptime()
+}
+
+pub struct FlickTracker {
+    threshold: f32,
+    last_point: Point,
+    last_delta: Option<Vector>,
+    last_time: f32,
+    flicked: bool,
+    stopped: bool,
+}
+
+impl FlickTracker {
+    pub fn new(_dpi: u32, time: f32, point: Point) -> Self {
+        // TODO maybe a better approach?
+        let dpi = 275;
+        Self {
+            threshold: FLICK_SPEED_THRESHOLD * dpi as f32 / 386.,
+            last_point: point,
+            last_delta: None,
+            last_time: time,
+            flicked: false,
+            stopped: true,
+        }
+    }
+
+    pub fn push(&mut self, time: f32, position: Point) {
+        let delta = position - self.last_point;
+        self.last_point = position;
+        let dt = time - self.last_time;
+        self.last_time = time;
+        if dt <= 0. || !dt.is_finite() {
+            return;
+        }
+        if delta.norm_squared() <= f32::EPSILON * f32::EPSILON {
+            self.stopped = true;
+            return;
+        }
+        if let Some(last_delta) = &self.last_delta {
+            let speed = delta.dot(last_delta) / dt;
+            if speed < self.threshold {
+                self.stopped = true;
+            }
+            if self.stopped && !self.flicked {
+                self.flicked = delta.magnitude() / dt >= self.threshold * 2.;
+            }
+            // if speed < self.threshold || self.stopped {
+            // self.stopped = delta.magnitude() / dt < self.threshold * 5.;
+            // self.flicked = self.threshold <= speed;
+            // if self.flicked {
+            // warn!("new flick!");
+            // }
+            // }
+        }
+        self.last_delta = Some(delta.normalize());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum JudgeStatus {
+    NotJudged,
+    PreJudge,
+    Judged,
+    Hold(bool, f64, f64, bool, f64, Judgement), // perfect, at, diff, pre-judge, up-time, head-grade
+}
+
+impl JudgeStatus {
+    /// A successful score before a hold's tail must not acquire the Miss rendering state.
+    /// Shared with event replay so early completion has the same visual lifetime.
+    pub fn finish_hold_score(&mut self, time: f64, tail: f64) -> bool {
+        if time < tail {
+            if let Self::Hold(_, _, _, ref mut scored, _, _) = self {
+                *scored = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, Serialize)]
+pub enum Judgement {
+    Perfect,
+    Good,
+    Bad,
+    Miss,
+    /// Perfect+（Perfect+）：比 Perfect 更严格，但只作为 Perfect 的子分类，
+    /// 不改变准确率与分数口径。追加在末尾以保持既有下标语义（0..=3）不变。
+    PerfectPlus,
+    Great,
+    Ok,
+    Meh,
+}
+
+/// 局内 early/late 判定条保留的最近命中数。
+pub const MAX_RECENT_HITS: usize = 24;
+
+/// 把一个时间偏移（秒，负=偏早）按判定窗口折算成判定等级；超出 bad 窗即 Miss。
+///
+/// 尾判（mania 风格的松手判定）也走这套口径。
+pub fn judgement_of_offset(off: f64, limits: &JudgeWindows) -> Judgement {
+    let side = limits.for_offset(off);
+    judgement_at_distance(off.abs(), &side, false)
+}
+
+/// Classify an already compensated distance; Phigros uses open window boundaries.
+pub fn judgement_at_distance(d: f64, w: &JudgeWindows, open: bool) -> Judgement {
+    let fits = |limit| if open { d < limit } else { d <= limit };
+    if w.grading.perfect_plus && fits(w.perfect_plus) {
+        Judgement::PerfectPlus
+    } else if fits(w.perfect) {
+        Judgement::Perfect
+    } else if w.grading.detailed && fits(w.extended[0]) {
+        Judgement::Great
+    } else if fits(w.good) {
+        Judgement::Good
+    } else if w.grading.detailed && fits(w.extended[1]) {
+        Judgement::Ok
+    } else if w.grading.detailed && fits(w.extended[2]) {
+        Judgement::Meh
+    } else if !w.grading.mania && fits(w.bad) {
+        Judgement::Bad
+    } else {
+        Judgement::Miss
+    }
+}
+
+pub const GRADE_ORDER: [(usize, &str); 8] = [
+    (4, "PERFECT+"),
+    (0, "PERFECT"),
+    (5, "GREAT"),
+    (1, "GOOD"),
+    (6, "OK"),
+    (7, "MEH"),
+    (2, "BAD"),
+    (3, "MISS"),
+];
+pub fn visible_grades(grading: crate::config::JudgeGrading) -> impl Iterator<Item = (usize, &'static str)> {
+    GRADE_ORDER
+        .into_iter()
+        .filter(move |(i, _)| (*i != 4 || grading.perfect_plus) && (*i != 2 || !grading.mania) && (*i < 5 || grading.detailed))
+}
+
+/// Positive offsets are late. Apply optional leniency only on that side,
+/// leaving the raw offset available for timing statistics.
+fn judge_distance(offset: f64, late_leniency: f64) -> f64 {
+    if offset > 0. {
+        (offset - late_leniency).max(0.)
+    } else {
+        -offset
+    }
+}
+
+const CLICK_PROTECTION_GAP: f64 = 0.01;
+
+#[derive(Clone, Copy, Debug)]
+struct MatchCandidate {
+    target: (usize, u32),
+    dt: f64,
+    key: f64,
+    offset: f64,
+    head: bool,
+    protected: bool,
+}
+
+/// Keep existing distance-weighted matching, with a separate timing-only
+/// interception for early tap/hold heads scanned before or after the protector.
+struct TouchMatcher {
+    click: bool,
+    drag_protect: bool,
+    flick_protect: bool,
+    ceiling: f64,
+    closest: Option<MatchCandidate>,
+    protection: Vec<MatchCandidate>,
+}
+
+impl TouchMatcher {
+    fn new(click: bool, drag_protect: bool, flick_protect: bool, bad: f64) -> Self {
+        Self {
+            click,
+            drag_protect,
+            flick_protect,
+            ceiling: bad + (X_DIFF_MAX / NOTE_HIT_RATIO_BASE - 1.).max(0.) * DIST_FACTOR,
+            closest: None,
+            protection: Vec::new(),
+        }
+    }
+
+    fn time_limit(&self, bad: f64) -> f64 {
+        self.closest.map_or(self.ceiling, |c| c.key).max(bad)
+    }
+
+    /// Called only after the note passes its spatial and judgement-window gates.
+    fn consider(&mut self, target: (usize, u32), kind: &NoteKind, status: &JudgeStatus, offset: f64, dt: f64, dist: f64, good: f64) {
+        let protected =
+            self.click && ((self.drag_protect && matches!(kind, NoteKind::Drag)) || (self.flick_protect && matches!(kind, NoteKind::Flick)));
+        if protected && !matches!(status, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+            return;
+        }
+        let dt = if !protected && matches!(kind, NoteKind::Drag | NoteKind::Flick) {
+            dt + good
+        } else {
+            dt
+        };
+        let candidate = MatchCandidate {
+            target,
+            dt,
+            key: dt + (dist / NOTE_HIT_RATIO_BASE - 1.).max(0.) * DIST_FACTOR,
+            offset,
+            head: matches!(kind, NoteKind::Click | NoteKind::Hold { .. }),
+            protected,
+        };
+        if protected {
+            self.protection.push(candidate);
+        } else if candidate.key < self.closest.map_or(self.ceiling, |c| c.key) {
+            self.closest = Some(candidate);
+        }
+    }
+
+    fn finish(mut self) -> Option<MatchCandidate> {
+        // A later special within 10ms replaces the previous one even if its
+        // absolute offset is larger. Resolve in chart-time order across lines.
+        self.protection
+            .sort_by(|a, b| b.offset.total_cmp(&a.offset).then(a.target.cmp(&b.target)));
+        let mut protection: Option<MatchCandidate> = None;
+        for candidate in self.protection {
+            if protection.is_none_or(|best| -candidate.offset + 1e-12 < best.offset.abs() + CLICK_PROTECTION_GAP) {
+                protection = Some(candidate);
+            }
+        }
+        if let Some(protection) = protection {
+            let intercepts = self.closest.is_none_or(|head| {
+                head.head && head.offset < 0.
+                    // Only absorb round-off from subtracting chart timestamps;
+                    // late leniency and horizontal ranking do not alter 10ms.
+                    && head.offset.abs() - protection.offset.abs() + 1e-12 >= CLICK_PROTECTION_GAP
+            });
+            if intercepts {
+                return Some(protection);
+            }
+        }
+        self.closest
+    }
+}
+
+fn consume_click_protection(kind: &NoteKind, matched: &mut HashSet<(usize, u32)>, target: (usize, u32)) {
+    if matches!(kind, NoteKind::Drag) {
+        // Click matching is independent of Drag's held-finger score arming.
+        matched.insert(target);
+    }
+}
+
+fn finger_blocked(blocked_finger_ids: &mut HashSet<u64>, id: u64, phase: TouchPhase, inside: bool) -> bool {
+    if matches!(phase, TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled) {
+        blocked_finger_ids.remove(&id);
+    }
+    if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+        return false;
+    }
+    if inside {
+        blocked_finger_ids.insert(id);
+    }
+    blocked_finger_ids.contains(&id)
+}
+
+/// 一次命中的真实时间偏移，供局内 early/late 判定条绘制。
+#[derive(Debug, Clone, Copy)]
+pub struct RecentHit {
+    /// 相对音符时间的时间差（秒）。负 = 偏早，正 = 偏晚。
+    pub offset: f64,
+    pub judgement: Judgement,
+    /// 记录时的游戏时间，用于淡出。
+    pub time: f64,
+}
+
+#[cfg(not(closed))]
+#[derive(Default, Clone)]
+pub(crate) struct JudgeInner {
+    grading: crate::config::JudgeGrading,
+    diffs: Vec<f64>,
+
+    combo: u32,
+    perfect_combo: u32,
+    max_combo: u32,
+    counts: [u32; 8],
+    num_of_notes: u32,
+    early_kind: [u32; 8],
+    late_kind: [u32; 8],
+    recent: Vec<RecentHit>,
+    /// 本局所有有效命中的偏移（秒），供结算时的偏差统计使用。
+    offsets: Vec<f64>,
+    /// 判定时间误差分布（-HIST_MAX_MS .. +HIST_MAX_MS，共 HIST_BUCKETS 个桶）。
+    hist: [u32; HIST_BUCKETS],
+    /// 血条模式的当前血量（0..=1）。
+    hp: f32,
+    /// 血条扣血倍率。
+    hp_amount: f32,
+    /// 血条整体倍率（回血与扣血同乘）。
+    hp_scale: f32,
+}
+
+#[cfg(not(closed))]
+impl JudgeInner {
+    pub fn new(num_of_notes: u32) -> Self {
+        Self {
+            grading: Default::default(),
+            diffs: Vec::new(),
+
+            combo: 0,
+            perfect_combo: 0,
+            max_combo: 0,
+            counts: [0; 8],
+            num_of_notes,
+            early_kind: [0; 8],
+            late_kind: [0; 8],
+            recent: Vec::new(),
+            offsets: Vec::new(),
+            hist: [0; HIST_BUCKETS],
+            hp: 1.,
+            hp_amount: 1.,
+            hp_scale: 1.,
+        }
+    }
+
+    pub fn set_hp_amount(&mut self, amount: f32) {
+        self.hp_amount = amount.max(0.);
+    }
+
+    pub fn set_hp_scale(&mut self, scale: f32) {
+        self.hp_scale = if scale.is_finite() { scale.max(0.) } else { 1. };
+    }
+
+    pub fn hp(&self) -> f32 {
+        self.hp
+    }
+
+    /// 记录一次命中的真实偏移。Miss 与拖拽/滑动音符没有有意义的偏移，不记录。
+    pub fn push_recent(&mut self, offset: f64, judgement: Judgement, time: f64) {
+        let judgement = if !self.grading.perfect_plus && matches!(judgement, Judgement::PerfectPlus) {
+            Judgement::Perfect
+        } else {
+            judgement
+        };
+        if !offset.is_finite() {
+            return;
+        }
+        // 累计本局所有有效命中的偏移；Miss 不代表击打精度，不入统计。
+        if !matches!(judgement, Judgement::Miss) {
+            self.offsets.push(offset);
+            // 同一批「真实计时」的命中同时进结算分布图。
+            self.push_hist(offset);
+        }
+        if matches!(judgement, Judgement::Miss) {
+            return;
+        }
+        if self.recent.len() == MAX_RECENT_HITS {
+            self.recent.remove(0);
+        }
+        self.recent.push(RecentHit { offset, judgement, time });
+    }
+
+    /// 记录一次真实计时的判定误差（秒），用于结算画面的判定分布图。
+    pub fn push_hist(&mut self, diff: f64) {
+        let width = HIST_MAX_MS * 2. / HIST_BUCKETS as f64;
+        let idx = ((diff * 1000. + HIST_MAX_MS) / width).clamp(0., HIST_BUCKETS as f64 - 1.) as usize;
+        self.hist[idx] += 1;
+    }
+
+    pub fn recent_hits(&self) -> &[RecentHit] {
+        &self.recent
+    }
+
+    /// 本局所有有效命中的偏移统计，返回 `(命中数, 平均偏移, 标准差)`，单位：秒。
+    /// 没有任何有效命中时返回 `None`。
+    pub fn offset_stats(&self) -> Option<(usize, f64, f64)> {
+        let n = self.offsets.len();
+        if n == 0 {
+            return None;
+        }
+        let mean = self.offsets.iter().sum::<f64>() / n as f64;
+        let var = self.offsets.iter().map(|it| (it - mean).powi(2)).sum::<f64>() / n as f64;
+        Some((n, mean, var.sqrt()))
+    }
+
+    pub fn commit(&mut self, what: Judgement, diff: f64) {
+        let what = if !self.grading.perfect_plus && matches!(what, Judgement::PerfectPlus) {
+            Judgement::Perfect
+        } else {
+            what
+        };
+        let what = if self.grading.mania && matches!(what, Judgement::Bad) {
+            Judgement::Miss
+        } else {
+            what
+        };
+        use Judgement::*;
+        if matches!(what, Judgement::Good) {
+            self.diffs.push(diff);
+        }
+        if diff < 0. {
+            self.early_kind[what as usize] += 1;
+        } else if diff > 0. {
+            self.late_kind[what as usize] += 1;
+        }
+        self.counts[what as usize] += 1;
+        self.perfect_combo = if matches!(what, Perfect | PerfectPlus) {
+            self.perfect_combo + 1
+        } else {
+            0
+        };
+        // 血条：Perfect+ / Perfect 回血，Good 微增，Bad 小扣，Miss 大扣。
+        let base = match what {
+            PerfectPlus => 0.02,
+            Perfect => 0.01,
+            Great => 0.006,
+            Good => 0.002,
+            Ok | Meh => 0.,
+            Bad => -0.06,
+            Miss => -0.12,
+        };
+        // 扣血再乘 hp_amount；回血 / 扣血统一再乘 hp_scale（总体倍率）。
+        let delta = base * self.hp_scale * if base < 0. { self.hp_amount } else { 1. };
+        self.hp = (self.hp + delta).clamp(0., 1.);
+        match what {
+            Perfect | PerfectPlus | Great | Good | Ok | Meh => {
+                self.combo += 1;
+                if self.combo > self.max_combo {
+                    self.max_combo = self.combo;
+                }
+            }
+            _ => {
+                self.combo = 0;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.combo = 0;
+        self.perfect_combo = 0;
+        self.max_combo = 0;
+        self.counts = [0; 8];
+        self.diffs.clear();
+        self.early_kind = [0; 8];
+        self.late_kind = [0; 8];
+        self.recent.clear();
+        self.offsets.clear();
+        self.hist = [0; HIST_BUCKETS];
+        self.hp = 1.;
+    }
+
+    /// Perfect+ 与 Perfect 同权，因此结果与接入 Perfect+ 之前逐位相同。
+    fn perfect_count(&self) -> u32 {
+        self.counts[0] + self.counts[4]
+    }
+
+    pub fn accuracy(&self) -> f64 {
+        self.accuracy_sum() / self.num_of_notes.max(1) as f64
+    }
+
+    fn accuracy_sum(&self) -> f64 {
+        let [good, great, ok, meh] = if self.grading.mania {
+            [2. / 3., 300. / 305., 1. / 3., 1. / 6.]
+        } else {
+            [0.65, 0.85, 0.5, 0.25]
+        };
+        self.perfect_count() as f64
+            + self.counts[1] as f64 * good
+            + self.counts[5] as f64 * great
+            + self.counts[6] as f64 * ok
+            + self.counts[7] as f64 * meh
+    }
+
+    pub fn real_time_accuracy(&self) -> f64 {
+        let cnt = self.counts.iter().sum::<u32>();
+        if cnt == 0 {
+            return 1.;
+        }
+        self.accuracy_sum() / cnt as f64
+    }
+
+    /// `no_combo_score` 为真时不把最大连击计入分数（分数 = 准确率 × 1,000,000）。
+    pub fn score(&self, no_combo_score: bool) -> u32 {
+        const TOTAL: u32 = 1000000;
+        if self.perfect_count() == self.num_of_notes {
+            TOTAL
+        } else if no_combo_score {
+            (self.accuracy() * TOTAL as f64).round() as u32
+        } else {
+            let score = (0.9 * self.accuracy() + self.max_combo as f64 / self.num_of_notes as f64 * 0.1) * TOTAL as f64;
+            score.round() as u32
+        }
+    }
+
+    pub fn result(&self, no_combo_score: bool) -> PlayResult {
+        let early = self.diffs.iter().filter(|it| **it < 0.).count() as u32;
+        // The score protocol measures RMS about the note time, including
+        // 250ms for misses and zero for automatic judgements. A centered
+        // standard deviation would misleadingly report zero for uniformly
+        // late hits, and previously disagreed with the uploaded record.
+        let mean = self.offset_stats().map_or(0., |(_, mean, _)| mean as f32);
+        let std = timing_mean_square(&self.offsets, self.counts[3], self.num_of_notes).sqrt() as f32;
+        PlayResult {
+            grading: self.grading,
+            score: self.score(no_combo_score),
+            accuracy: self.accuracy(),
+            max_combo: self.max_combo,
+            num_of_notes: self.num_of_notes,
+            counts: self.counts,
+            early,
+            late: self.diffs.len() as u32 - early,
+            std,
+            mean,
+            offsets: self.offsets.clone(),
+            hist: self.hist,
+            early_kind: self.early_kind,
+            late_kind: self.late_kind,
+        }
+    }
+
+    pub fn combo(&self) -> u32 {
+        self.combo
+    }
+    pub fn perfect_combo(&self) -> u32 {
+        self.perfect_combo
+    }
+
+    pub fn counts(&self) -> [u32; 8] {
+        self.counts
+    }
+}
+
+/// Timing statistic shared by the result screen and score token (seconds²).
+pub fn timing_mean_square(offsets: &[f64], misses: u32, notes: u32) -> f64 {
+    if notes == 0 {
+        return 0.;
+    }
+    (offsets.iter().filter(|it| it.is_finite()).map(|it| it * it).sum::<f64>() + misses as f64 * 0.25 * 0.25) / notes as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{judgement_of_offset, JudgeInner, JudgeStatus, Judgement, MAX_RECENT_HITS};
+    use crate::config::JudgeWindows;
+
+    #[test]
+    fn perfect_combo_is_a_display_streak_without_changing_score_or_max_combo() {
+        use Judgement::*;
+        for breaker in [Great, Good, Ok, Meh, Bad, Miss] {
+            let mut j = JudgeInner::new(6);
+            j.commit(PerfectPlus, 0.);
+            j.commit(Perfect, 0.);
+            assert_eq!(j.perfect_combo(), 2);
+            j.commit(breaker, 0.);
+            assert_eq!(j.perfect_combo(), 0);
+            j.commit(Perfect, 0.);
+            assert_eq!(j.perfect_combo(), 1);
+            if matches!(breaker, Great | Good | Ok | Meh) {
+                assert_eq!(j.combo(), 4);
+                assert_eq!(j.result(false).max_combo, 4);
+            }
+            let copy = j.clone();
+            assert_eq!(copy.perfect_combo(), 1);
+            assert_eq!(copy.score(false), j.score(false));
+            j.reset();
+            assert_eq!(j.perfect_combo(), 0);
+        }
+    }
+
+    #[test]
+    fn hold_score_and_replay_preserve_success_until_tail() {
+        for perfect in [true, false] {
+            let mut status = JudgeStatus::Hold(perfect, 0.5, -0.03, false, f64::INFINITY, Judgement::Perfect);
+            assert!(status.finish_hold_score(0.781, 1.));
+            assert!(matches!(status, JudgeStatus::Hold(p, 0.5, -0.03, true, _, _) if p == perfect));
+            assert!(status.finish_hold_score(0.99, 1.));
+            assert!(!status.finish_hold_score(1., 1.), "real tail ends the visual hold");
+        }
+        let mut miss = JudgeStatus::Judged;
+        assert!(!miss.finish_hold_score(0.8, 1.), "a miss must never regain successful hold effects");
+        let mut unhit = JudgeStatus::NotJudged;
+        assert!(!unhit.finish_hold_score(0.8, 1.), "a score cannot invent a missing head event");
+    }
+
+    fn match_pair(
+        kind: &crate::core::NoteKind,
+        status: &super::JudgeStatus,
+        head_offset: f64,
+        special_offset: f64,
+        enabled: bool,
+        reverse: bool,
+    ) -> super::MatchCandidate {
+        use super::{JudgeStatus, TouchMatcher};
+        use crate::core::NoteKind;
+        let mut matcher = TouchMatcher::new(true, enabled, enabled, super::LIMIT_BAD);
+        for special in if reverse { [true, false] } else { [false, true] } {
+            let (target, kind, status, off) = if special {
+                ((1, 0), kind, status, special_offset)
+            } else {
+                ((0, 0), &NoteKind::Click, &JudgeStatus::NotJudged, head_offset)
+            };
+            matcher.consider(target, kind, status, off, super::judge_distance(off, 0.), 0., super::LIMIT_GOOD);
+        }
+        matcher.finish().unwrap()
+    }
+
+    #[test]
+    fn click_protection_requires_early_head_and_at_least_ten_ms_closer() {
+        use super::JudgeStatus::NotJudged;
+        use crate::core::NoteKind::{Drag, Flick};
+        for kind in [Drag, Flick] {
+            for reverse in [false, true] {
+                for (head, special, intercept) in [
+                    (-0.100, -0.091, false), // 9ms closer
+                    (-0.100, -0.090, true),  // inclusive 10ms
+                    (-0.100, -0.089, true),
+                    (-0.100, 0.090, true), // late special can still be closer
+                    (-0.100, 0.091, false),
+                    (-0.100, -0.100, false),
+                    (-0.100, -0.110, false),
+                    (-0.020, -0.01000001, false), // actually below threshold
+                    (0.100, 0., false),           // late blue cannot be intercepted
+                    (0., 0., false),              // exactly on-time blue
+                ] {
+                    let selected = match_pair(&kind, &NotJudged, head, special, true, reverse);
+                    assert_eq!(selected.protected, intercept, "{kind:?}: head={head}, special={special}, reverse={reverse}");
+                    assert_eq!(selected.target.0, usize::from(intercept));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_protectors_follow_chronology_instead_of_nearest_absolute_offset() {
+        use super::{JudgeStatus, TouchMatcher};
+        use crate::core::NoteKind;
+        for reverse in [false, true] {
+            for (head, protected) in [(0.010, false), (0.015, true)] {
+                let mut matcher = TouchMatcher::new(true, true, true, super::LIMIT_BAD);
+                let mut notes = [(0, 0., NoteKind::Flick), (1, 0.005, NoteKind::Drag), (2, head, NoteKind::Click)];
+                if reverse {
+                    notes.reverse();
+                }
+                for (id, time, kind) in notes {
+                    let offset = -0.1 - time;
+                    matcher.consider((id, 0), &kind, &JudgeStatus::NotJudged, offset, offset.abs(), 0., super::LIMIT_GOOD);
+                }
+                let selected = matcher.finish().unwrap();
+                assert_eq!(selected.protected, protected);
+                assert_eq!(selected.target.0, if protected { 1 } else { 2 });
+            }
+        }
+    }
+
+    #[test]
+    fn yellow_consumes_one_click_but_red_can_intercept_repeated_clicks() {
+        use super::{consume_click_protection, JudgeStatus};
+        use crate::core::NoteKind::{Drag, Flick};
+        for kind in [Drag, Flick] {
+            for status in [JudgeStatus::NotJudged, JudgeStatus::PreJudge] {
+                let mut matched = std::collections::HashSet::new();
+                for click in 0..3 {
+                    let selected = match_pair(&kind, &status, -0.100, 0., !matched.contains(&(1, 0)), click % 2 == 0);
+                    let intercept = matches!(kind, Flick) || click == 0;
+                    assert_eq!(selected.protected, intercept, "{kind:?} click {click}");
+                    if selected.protected {
+                        consume_click_protection(&kind, &mut matched, (1, 0));
+                    }
+                }
+                assert!(matches!(status, JudgeStatus::NotJudged | JudgeStatus::PreJudge));
+                assert_eq!(matched.contains(&(1, 0)), matches!(kind, Drag));
+            }
+        }
+    }
+
+    #[test]
+    fn protection_uses_raw_timing_not_late_leniency_or_horizontal_rank() {
+        use super::{judge_distance, JudgeStatus, TouchMatcher};
+        use crate::core::NoteKind;
+        for (head, special, expected) in [(-0.100, 0.099, false), (-0.100, 0.090, true), (0.001, 0., false)] {
+            let mut matcher = TouchMatcher::new(true, true, true, super::LIMIT_BAD);
+            matcher.consider(
+                (0, 0),
+                &NoteKind::Click,
+                &JudgeStatus::NotJudged,
+                head,
+                judge_distance(head, 0.070),
+                super::X_DIFF_MAX,
+                super::LIMIT_GOOD,
+            );
+            matcher.consider((1, 0), &NoteKind::Flick, &JudgeStatus::NotJudged, special, judge_distance(special, 0.070), 0., super::LIMIT_GOOD);
+            assert_eq!(matcher.finish().unwrap().protected, expected);
+        }
+    }
+
+    #[test]
+    fn independent_protection_switches_and_flick_gestures_preserve_legacy_ranking() {
+        use super::{JudgeStatus, TouchMatcher};
+        use crate::core::NoteKind;
+        for kind in [NoteKind::Drag, NoteKind::Flick] {
+            assert!(!match_pair(&kind, &JudgeStatus::NotJudged, -0.100, 0., false, false).protected);
+            let drag = matches!(kind, NoteKind::Drag);
+            for click in [true, false] {
+                for enabled in [false, true] {
+                    let mut matcher =
+                        TouchMatcher::new(click, if drag { enabled } else { true }, if drag { true } else { enabled }, super::LIMIT_BAD);
+                    matcher.consider((0, 0), &kind, &JudgeStatus::NotJudged, 0., 0., 0., super::LIMIT_GOOD);
+                    assert_eq!(matcher.finish().unwrap().protected, click && enabled);
+                }
+            }
+        }
+        let mut matcher = TouchMatcher::new(true, true, true, super::LIMIT_BAD);
+        matcher.consider(
+            (0, 0),
+            &NoteKind::Hold {
+                end_time: 2.,
+                end_height: 1.,
+            },
+            &JudgeStatus::NotJudged,
+            -0.100,
+            0.100,
+            0.,
+            super::LIMIT_GOOD,
+        );
+        matcher.consider((1, 0), &NoteKind::Drag, &JudgeStatus::NotJudged, 0., 0., 0., super::LIMIT_GOOD);
+        assert!(matcher.finish().unwrap().protected, "hold heads use the same click interception rule");
+    }
+
+    #[test]
+    fn finger_blocking_survives_field_disappearance_until_release() {
+        use macroquad::prelude::TouchPhase::*;
+        let mut blocked_finger_ids = std::collections::HashSet::new();
+        assert!(super::finger_blocked(&mut blocked_finger_ids, 7, Started, true));
+        assert!(super::finger_blocked(&mut blocked_finger_ids, 7, Stationary, false));
+        assert!(super::finger_blocked(&mut blocked_finger_ids, 7, Moved, false));
+        assert!(!super::finger_blocked(&mut blocked_finger_ids, 8, Started, false));
+        assert!(!super::finger_blocked(&mut blocked_finger_ids, 7, Ended, true));
+        assert!(!super::finger_blocked(&mut blocked_finger_ids, 7, Started, false));
+        assert!(super::finger_blocked(&mut blocked_finger_ids, 7, Moved, true));
+        assert!(!super::finger_blocked(&mut blocked_finger_ids, 7, Cancelled, true));
+    }
+
+    #[test]
+    fn configured_windows_and_late_leniency_keep_exact_boundaries() {
+        let mut config = crate::config::Config::default();
+        config.lim_perfect_plus_ms = 12.;
+        config.lim_perfect_ms = 40.;
+        config.lim_good_ms = 90.;
+        config.lim_bad_ms = 180.;
+        let w = config.judge_windows();
+        for (ms, expected) in [
+            (12., Judgement::PerfectPlus),
+            (40., Judgement::Perfect),
+            (90., Judgement::Good),
+            (180., Judgement::Bad),
+            (181., Judgement::Miss),
+        ] {
+            for sign in [-1., 1.] {
+                assert_eq!(judgement_of_offset(sign * ms / 1000., &w) as u8, expected as u8);
+            }
+        }
+        assert_eq!(super::judge_distance(-0.050, 0.030), 0.050);
+        assert!((super::judge_distance(0.050, 0.030) - 0.020).abs() < 1e-12);
+        assert_eq!(super::judge_distance(0.020, 0.030), 0.);
+    }
+
+    #[test]
+    fn stationary_and_duplicate_timestamp_flick_samples_stay_finite() {
+        let mut tracker = super::FlickTracker::new(275, 0., super::Point::new(0., 0.));
+        tracker.push(0., super::Point::new(0., 0.));
+        tracker.push(0.01, super::Point::new(0., 0.));
+        tracker.push(0.02, super::Point::new(0.05, 0.));
+        tracker.push(0.03, super::Point::new(0.10, 0.));
+        assert!(tracker.flicked);
+        assert!(tracker.last_delta.unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn extended_grades_boundaries_scoring_and_perfect_plus_switch() {
+        let mut cfg = crate::config::Config::default();
+        cfg.lim_perfect_ms = 40.;
+        cfg.lim_good_ms = 100.;
+        cfg.judge_grading.detailed = true;
+        cfg.judge_grading.late_ms = [75., 135., 165.];
+        let windows = cfg.judge_windows();
+        for (offset, expected) in [
+            (0., Judgement::PerfectPlus),
+            (0.03, Judgement::Perfect),
+            (0.05, Judgement::Great),
+            (0.09, Judgement::Good),
+            (0.12, Judgement::Ok),
+            (0.15, Judgement::Meh),
+            (0.20, Judgement::Bad),
+            (0.23, Judgement::Miss),
+        ] {
+            for sign in [-1., 1.] {
+                assert_eq!(judgement_of_offset(offset * sign, &windows) as u8, expected as u8);
+            }
+        }
+        assert_eq!(judgement_of_offset(-0.072, &windows) as u8, Judgement::Good as u8);
+        assert_eq!(judgement_of_offset(0.072, &windows) as u8, Judgement::Great as u8);
+        for (n, bound) in [0.016, 0.040, 0.070, 0.100, 0.130, 0.160, 0.220].into_iter().enumerate() {
+            let expected = [4, 0, 5, 1, 6, 7, 2][n];
+            assert_eq!(judgement_of_offset(-bound, &windows) as u8, expected);
+            assert_ne!(super::judgement_at_distance(bound, &windows.for_offset(-1.), true) as u8, expected);
+        }
+        let mut j = JudgeInner::new(8);
+        j.grading = cfg.judge_grading;
+        for (id, _) in super::GRADE_ORDER {
+            j.commit(
+                match id {
+                    4 => Judgement::PerfectPlus,
+                    0 => Judgement::Perfect,
+                    5 => Judgement::Great,
+                    1 => Judgement::Good,
+                    6 => Judgement::Ok,
+                    7 => Judgement::Meh,
+                    2 => Judgement::Bad,
+                    _ => Judgement::Miss,
+                },
+                0.,
+            );
+        }
+        assert_eq!(j.counts(), [1; 8]);
+        assert_eq!(j.max_combo, 6);
+        assert_eq!(j.combo(), 0);
+        assert!((j.accuracy() - 4.25 / 8.).abs() < 1e-12);
+        assert_eq!(j.score(true), 531250);
+        assert_eq!(j.score(false), 553125);
+        cfg.judge_grading.perfect_plus = false;
+        cfg.theoretical_score = true;
+        cfg.clamp_judge_windows();
+        assert!(!cfg.theoretical_score);
+        assert_eq!(judgement_of_offset(0., &cfg.judge_windows()) as u8, Judgement::Perfect as u8);
+        let mut j = JudgeInner::new(1);
+        j.grading = cfg.judge_grading;
+        j.commit(Judgement::PerfectPlus, 0.);
+        assert_eq!(j.counts(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(j.result(false).displayed_score(true), 1000000);
+        assert!(!cfg.is_official_play(crate::config::Mods::empty()));
+        cfg.force_official_play(&mut crate::config::Mods::empty());
+        assert!(!cfg.judge_grading.detailed);
+    }
+
+    #[test]
+    fn mania_windows_and_requested_accuracy_weights_match_all_six_grades() {
+        let mut c = crate::config::Config::default();
+        c.apply_osu_mania_od(10);
+        let w = c.judge_windows();
+        let offsets = [0.0135, 0.0345, 0.0675, 0.0975, 0.1215, 0.122];
+        let grades = [
+            Judgement::Perfect,
+            Judgement::Great,
+            Judgement::Good,
+            Judgement::Ok,
+            Judgement::Meh,
+            Judgement::Miss,
+        ];
+        for ((offset, grade), weight) in offsets.into_iter().zip(grades).zip([1., 300. / 305., 2. / 3., 1. / 3., 1. / 6., 0.]) {
+            for sign in [-1., 1.] {
+                assert_eq!(judgement_of_offset(offset * sign, &w) as u8, grade as u8);
+            }
+            let mut j = JudgeInner::new(1);
+            j.grading = c.judge_grading;
+            j.commit(grade, offset);
+            assert!((j.accuracy() - weight).abs() < 1e-12);
+            assert!((j.real_time_accuracy() - weight).abs() < 1e-12);
+        }
+        let mut j = JudgeInner::new(1);
+        j.grading = c.judge_grading;
+        j.commit(Judgement::Bad, 0.15);
+        assert_eq!(j.counts()[2], 0);
+        assert_eq!(j.counts()[3], 1);
+    }
+
+    #[test]
+    fn theoretical_result_bonus_does_not_change_saved_score() {
+        let result = super::PlayResult {
+            score: 1_000_000,
+            counts: [0, 0, 0, 0, 2000, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(result.displayed_score(true), 1_002_000);
+        assert_eq!(result.displayed_score(false), 1_000_000);
+        assert_eq!(result.score, 1_000_000);
+    }
+
+    #[test]
+    fn gameplay_and_result_theoretical_scores_share_the_bonus() {
+        let mut judge = JudgeInner::new(10);
+        for _ in 0..9 {
+            judge.commit(Judgement::PerfectPlus, 0.);
+        }
+        judge.commit(Judgement::Good, 0.12);
+        for no_combo in [false, true] {
+            let raw = judge.score(no_combo);
+            let result = judge.result(no_combo);
+            assert_eq!(super::score_for_display(raw, judge.counts()[4], true), result.displayed_score(true));
+            assert_eq!(result.displayed_score(true), raw + 9);
+            assert_eq!(result.displayed_score(false), raw);
+            assert_eq!(judge.score(no_combo), raw);
+        }
+    }
+
+    #[test]
+    fn full_combo_rating_precedes_score_tiers() {
+        for score in [690000, 819999, 879999, 919999, 959000, 999999] {
+            assert_eq!(super::icon_index(score, true), 6);
+        }
+        assert_eq!(super::icon_index(1000000, true), 7);
+        assert_eq!(super::icon_index(959000, false), 4);
+        assert_eq!(super::icon_index(960000, false), 5);
+    }
+
+    /// 时间偏移 → 判定等级的分档，早/晚对称，超过 bad 窗即 Miss。尾判走同一口径。
+    #[test]
+    fn offset_tiering() {
+        let limits = JudgeWindows {
+            perfect_plus: 0.016,
+            perfect: 0.08,
+            good: 0.16,
+            bad: 0.22,
+            fullscreen: false,
+            grading: Default::default(),
+            extended: [0.; 3],
+            extended_early: [0.; 3],
+            extended_late: [0.; 3],
+            early: [0.016, 0.08, 0.16, 0.22],
+            late: [0.016, 0.08, 0.16, 0.22],
+        };
+        assert!(matches!(judgement_of_offset(0.0, &limits), Judgement::PerfectPlus));
+        assert!(matches!(judgement_of_offset(0.016, &limits), Judgement::PerfectPlus));
+        assert!(matches!(judgement_of_offset(0.05, &limits), Judgement::Perfect));
+        assert!(matches!(judgement_of_offset(-0.05, &limits), Judgement::Perfect));
+        assert!(matches!(judgement_of_offset(0.12, &limits), Judgement::Good));
+        assert!(matches!(judgement_of_offset(0.20, &limits), Judgement::Bad));
+        assert!(matches!(judgement_of_offset(0.30, &limits), Judgement::Miss));
+        assert!(matches!(judgement_of_offset(-0.30, &limits), Judgement::Miss));
+    }
+
+    /// Perfect+ 与 Perfect 同权：同样的「完美」个数落在哪一档，准确率、分数、连击都应一致。
+    #[test]
+    fn sided_offset_tiering_covers_tail_and_pro_grades() {
+        let mut cfg = crate::config::Config::default();
+        cfg.judge_timing.early_ms = Some([16., 60., 100., 200.]);
+        cfg.judge_timing.late_ms = Some([20., 90., 180., 220.]);
+        let windows = cfg.judge_windows();
+        for (offset, expected) in [
+            (-0.018, Judgement::Perfect),
+            (0.018, Judgement::PerfectPlus),
+            (-0.075, Judgement::Good),
+            (0.075, Judgement::Perfect),
+            (-0.150, Judgement::Bad),
+            (0.150, Judgement::Good),
+            (-0.201, Judgement::Miss),
+            (0.201, Judgement::Bad),
+        ] {
+            assert_eq!(judgement_of_offset(offset, &windows) as u8, expected as u8);
+        }
+    }
+
+    #[test]
+    fn perfect_plus_weighs_like_perfect() {
+        let mut a = JudgeInner::new(4);
+        for _ in 0..3 {
+            a.commit(Judgement::Perfect, 0.01);
+        }
+        a.commit(Judgement::Good, 0.1);
+
+        let mut b = JudgeInner::new(4);
+        for _ in 0..3 {
+            b.commit(Judgement::PerfectPlus, 0.005);
+        }
+        b.commit(Judgement::Good, 0.1);
+
+        assert_eq!(a.counts(), [3, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(b.counts(), [0, 1, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(a.accuracy(), b.accuracy());
+        assert_eq!(a.score(false), b.score(false));
+        assert_eq!(a.combo(), b.combo());
+        assert_eq!(a.score(false), 921250);
+    }
+
+    /// 全 Perfect+ 与全 Perfect 一样拿满分。
+    #[test]
+    fn all_perfect_plus_is_full_score() {
+        let mut j = JudgeInner::new(10);
+        for _ in 0..10 {
+            j.commit(Judgement::PerfectPlus, 0.0);
+        }
+        assert_eq!(j.score(false), 1000000);
+        assert!((j.accuracy() - 1.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn offset_stats_ignores_miss() {
+        let mut j = JudgeInner::new(64);
+        assert!(j.offset_stats().is_none());
+        j.push_recent(0.01, Judgement::Perfect, 1.);
+        j.push_recent(0.03, Judgement::Perfect, 2.);
+        j.push_recent(0.5, Judgement::Miss, 3.);
+        let (n, mean, sd) = j.offset_stats().unwrap();
+        assert_eq!(n, 2);
+        assert!((mean - 0.02).abs() < 1e-9);
+        assert!((sd - 0.01).abs() < 1e-9);
+        j.reset();
+        assert!(j.offset_stats().is_none());
+    }
+
+    #[test]
+    fn result_error_matches_the_score_protocol_with_bias_misses_and_auto_notes() {
+        let mut j = JudgeInner::new(4);
+        for _ in 0..2 {
+            j.push_recent(0.02, Judgement::Perfect, 1.);
+            j.commit(Judgement::Perfect, 0.02);
+        }
+        j.commit(Judgement::Perfect, 0.); // Automatic drag/flick: no timing sample.
+        j.commit(Judgement::Miss, 0.);
+        assert_eq!(j.offset_stats().unwrap().2, 0.);
+        let expected = ((2. * 0.02f64.powi(2) + 0.25f64.powi(2)) / 4.).sqrt();
+        assert!((j.result(false).std as f64 - expected).abs() < 1e-8);
+        assert!((j.result(false).mean - 0.02).abs() < 1e-8);
+        assert_eq!(super::timing_mean_square(&[], 4, 4).sqrt(), 0.25);
+        assert_eq!(super::timing_mean_square(&[], 0, 0), 0.);
+        j.push_recent(f64::NAN, Judgement::Perfect, 2.);
+        assert_eq!(j.offset_stats().unwrap().0, 2);
+    }
+
+    /// 判定条只记录真实偏移：Miss 不入队，队列长度封顶。
+    #[test]
+    fn recent_hits_records_real_offsets_only() {
+        let mut j = JudgeInner::new(64);
+        j.push_recent(0.01, Judgement::Perfect, 1.);
+        j.push_recent(0.2, Judgement::Miss, 2.);
+        assert_eq!(j.recent_hits().len(), 1);
+        assert!(matches!(j.recent_hits()[0].judgement, Judgement::Perfect));
+
+        for i in 0..MAX_RECENT_HITS + 5 {
+            j.push_recent(i as f64 * 0.001, Judgement::Good, i as f64);
+        }
+        assert_eq!(j.recent_hits().len(), MAX_RECENT_HITS);
+    }
+
+    /// 血条：Perfect+/Perfect 回血、Bad/Miss 扣血；扣血受倍率影响，且夹在 0..=1，重开回到满血。
+    #[test]
+    fn hp_drains_and_heals() {
+        let mut j = JudgeInner::new(64);
+        assert!((j.hp() - 1.).abs() < 1e-5);
+
+        j.commit(Judgement::Miss, 0.);
+        assert!((j.hp() - 0.88).abs() < 1e-5);
+        j.commit(Judgement::Bad, 0.);
+        assert!((j.hp() - 0.82).abs() < 1e-5);
+        j.commit(Judgement::Good, 0.);
+        assert!((j.hp() - 0.822).abs() < 1e-5);
+        j.commit(Judgement::Perfect, 0.);
+        assert!((j.hp() - 0.832).abs() < 1e-5);
+        j.commit(Judgement::PerfectPlus, 0.);
+        assert!((j.hp() - 0.852).abs() < 1e-5);
+
+        j.set_hp_amount(2.);
+        j.commit(Judgement::Miss, 0.);
+        assert!((j.hp() - 0.612).abs() < 1e-5);
+
+        j.reset();
+        assert!((j.hp() - 1.).abs() < 1e-5);
+    }
+}
+
+#[rustfmt::skip]
+#[cfg(closed)]
+pub mod inner;
+#[cfg(closed)]
+use inner::*;
+
+type Judgements = Vec<(f64, u32, u32, Result<Judgement, bool>, f64, Option<Judgement>)>;
+
+#[cfg(not(closed))]
+#[derive(Clone)]
+pub struct ReplayJudgeState(JudgeInner);
+
+#[repr(C)]
+pub struct Judge {
+    phigros: Option<phigros::Engine>,
+    click_protected: HashSet<(usize, u32)>,
+    // notes of each line in order
+    // LinkedList::drain_filter is unstable...
+    pub notes: Vec<(Vec<u32>, usize)>,
+    pub trackers: HashMap<u64, FlickTracker>,
+    pub last_time: f64,
+    pub blocked_finger_ids: HashSet<u64>,
+    sound_schedule: Vec<(f64, HitSound)>,
+    sound_cursor: usize,
+
+    key_down_count: u32,
+
+    pub(crate) inner: JudgeInner,
+    pub judgements: RefCell<Judgements>,
+    recording_attempt: u64,
+    recording_active: bool,
+}
+
+#[derive(Default)]
+struct TouchStatus {
+    touches: Vec<Touch>,
+    key_delta: i32,
+    keys_down: u32,
+}
+
+static SUBSCRIBER_ID: Lazy<usize> = Lazy::new(register_input_subscriber);
+thread_local! {
+    static TOUCHES: RefCell<TouchStatus> = RefCell::default();
+    static WHEEL: RefCell<(f32, f32)> = RefCell::default();
+}
+
+pub fn take_wheel() -> (f32, f32) {
+    WHEEL.with(|it| mem::take(&mut *it.borrow_mut()))
+}
+
+impl Judge {
+    /// A selected time segment may end before a Hold's natural judgement.
+    /// Count its outstanding result once instead of silently losing it.
+    pub fn finish_practice_round(&mut self, chart: &mut Chart, time: f64, tail_judge: bool) {
+        for (line_id, line) in chart.lines.iter_mut().enumerate() {
+            for (id, note) in line.notes.iter_mut().enumerate() {
+                if note.fake || note.time > time || matches!(note.judge, JudgeStatus::Judged) {
+                    continue;
+                }
+                let held = matches!(note.judge, JudgeStatus::Hold(..));
+                self.commit(time, Judgement::Miss, line_id as u32, id as u32, 0.);
+                if tail_judge && !held && matches!(note.kind, NoteKind::Hold { .. }) {
+                    self.commit(time, Judgement::Miss, line_id as u32, id as u32, 0.);
+                }
+                note.judge = JudgeStatus::Judged;
+            }
+        }
+    }
+    #[cfg(not(closed))]
+    pub fn replay_snapshot(&self) -> ReplayJudgeState {
+        ReplayJudgeState(self.inner.clone())
+    }
+    #[cfg(not(closed))]
+    pub fn restore_replay_snapshot(&mut self, state: &ReplayJudgeState) {
+        self.inner = state.0.clone();
+    }
+    pub fn record_replay_offset(&mut self, t: f64, grade: Judgement, diff: f64) {
+        self.inner.push_recent(diff, grade, t);
+    }
+    pub fn new(chart: &Chart, hold_tail_judge: bool) -> Self {
+        let mut sound_schedule: Vec<_> = chart
+            .lines
+            .iter()
+            .flat_map(|line| line.notes.iter())
+            .filter(|note| !note.fake)
+            .map(|note| (note.time, note.hitsound.clone()))
+            .collect();
+        sound_schedule.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let notes = chart
+            .lines
+            .iter()
+            .map(|line| {
+                let mut idx: Vec<u32> = (0..(line.notes.len() as u32)).filter(|it| !line.notes[*it as usize].fake).collect();
+                idx.sort_by_key(|id| line.notes[*id as usize].time.not_nan());
+                (idx, 0)
+            })
+            .collect();
+        let mut num_of_notes: u32 = chart.lines.iter().map(|it| it.notes.iter().filter(|it| !it.fake).count() as u32).sum();
+        if hold_tail_judge {
+            // 尾判模式下每个 hold 头尾各判一次，谱面音符数也相应增加。
+            num_of_notes += chart
+                .lines
+                .iter()
+                .map(|it| it.notes.iter().filter(|it| !it.fake && matches!(it.kind, NoteKind::Hold { .. })).count() as u32)
+                .sum::<u32>();
+        }
+        Self {
+            recording_attempt: 0,
+            recording_active: true,
+            phigros: None,
+            click_protected: HashSet::new(),
+            notes,
+            trackers: HashMap::new(),
+            last_time: 0.,
+            blocked_finger_ids: HashSet::new(),
+            sound_schedule,
+            sound_cursor: 0,
+
+            key_down_count: 0,
+
+            inner: JudgeInner::new(num_of_notes),
+            judgements: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.recording_attempt = self.recording_attempt.wrapping_add(1);
+        self.recording_active = true;
+        self.phigros = None;
+        self.click_protected.clear();
+        self.notes.iter_mut().for_each(|it| it.1 = 0);
+        self.trackers.clear();
+        self.blocked_finger_ids.clear();
+        self.sound_cursor = 0;
+        self.key_down_count = 0;
+        self.inner.reset();
+        self.judgements.borrow_mut().clear();
+    }
+
+    /// Explicit attempt identity: clock correction, pause countdowns and the
+    /// ending animation are not retries and must never erase a replay tape.
+    pub fn recording_attempt(&self) -> u64 {
+        self.recording_attempt
+    }
+
+    pub fn recording_active(&self) -> bool {
+        self.recording_active
+    }
+    pub fn set_recording_active(&mut self, active: bool) {
+        self.recording_active = active;
+    }
+
+    /// Releases still arrive while gameplay judgement is paused. Consuming
+    /// their lifecycle prevents fingers from remaining blocked after resuming.
+    pub fn observe_paused_input(&mut self) {
+        if let Some(engine) = &mut self.phigros {
+            engine.clear_input();
+        }
+        TOUCHES.with(|status| {
+            let status = status.borrow();
+            self.key_down_count = self.key_down_count.saturating_add_signed(status.key_delta);
+            for touch in &status.touches {
+                if matches!(touch.phase, TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.blocked_finger_ids.remove(&touch.id);
+                    self.trackers.remove(&touch.id);
+                }
+            }
+        });
+    }
+
+    /// Advance note pointers past notes before time `t`, marking them as judged.
+    /// Used in exercise mode to skip notes before the exercise range start.
+    pub fn advance_to(&mut self, chart: &mut Chart, t: f64) {
+        if let Some(engine) = &mut self.phigros {
+            engine.advance_to(t);
+        }
+        for (line, (idx, st)) in chart.lines.iter_mut().zip(self.notes.iter_mut()) {
+            while *st < idx.len() {
+                let note = &mut line.notes[idx[*st] as usize];
+                if note.time >= t {
+                    break;
+                }
+                note.judge = JudgeStatus::Judged;
+                *st += 1;
+            }
+        }
+        self.last_time = t;
+        self.sound_cursor = self.sound_schedule.partition_point(|(time, _)| *time < t);
+    }
+
+    pub fn set_grading(&mut self, grading: crate::config::JudgeGrading) {
+        self.inner.grading = grading;
+    }
+
+    pub fn commit(&mut self, t: f64, what: Judgement, line_id: u32, note_id: u32, diff: f64) {
+        let what = if !self.inner.grading.perfect_plus && matches!(what, Judgement::PerfectPlus) {
+            Judgement::Perfect
+        } else {
+            what
+        };
+        let what = if self.inner.grading.mania && matches!(what, Judgement::Bad) {
+            Judgement::Miss
+        } else {
+            what
+        };
+        self.judgements.borrow_mut().push((t, line_id, note_id, Ok(what), diff, None));
+        self.inner.commit(what, diff);
+    }
+
+    #[inline]
+    pub fn accuracy(&self) -> f64 {
+        self.inner.accuracy()
+    }
+
+    #[inline]
+    pub fn real_time_accuracy(&self) -> f64 {
+        self.inner.real_time_accuracy()
+    }
+
+    #[inline]
+    pub fn score(&self, no_combo_score: bool) -> u32 {
+        self.inner.score(no_combo_score)
+    }
+
+    pub fn displayed_score(&self, no_combo_score: bool, theoretical: bool) -> u32 {
+        score_for_display(
+            self.score(no_combo_score),
+            self.inner.counts[Judgement::PerfectPlus as usize],
+            theoretical && self.inner.grading.perfect_plus,
+        )
+    }
+
+    pub(crate) fn on_new_frame() {
+        let mut handler = Handler {
+            status: TouchStatus::default(),
+            wheel: (0., 0.),
+        };
+        repeat_all_miniquad_input(&mut handler, *SUBSCRIBER_ID);
+        handler.finalize();
+        crate::diagnostics::frame(&handler.status.touches);
+        TOUCHES.with(|it| {
+            *it.borrow_mut() = handler.status;
+        });
+        WHEEL.with(|it| {
+            *it.borrow_mut() = handler.wheel;
+        });
+    }
+
+    fn touch_transform(flip_x: bool) -> impl Fn(&mut Touch) {
+        Self::touch_transform_in(get_viewport(), flip_x)
+    }
+
+    fn touch_transform_in(vp: crate::viewport::Viewport, flip_x: bool) -> impl Fn(&mut Touch) {
+        move |touch| {
+            let p = touch.position;
+            touch.position = vec2(
+                (p.x - vp.0 as f32) / vp.2 as f32 * 2. - 1.,
+                ((p.y - (screen_height() - (vp.1 + vp.3) as f32)) / vp.3 as f32 * 2. - 1.) / (vp.2 as f32 / vp.3 as f32),
+            );
+            if flip_x {
+                touch.position.x *= -1.;
+            }
+        }
+    }
+
+    pub fn get_touches() -> Vec<Touch> {
+        Self::get_touches_in(get_viewport())
+    }
+
+    /// HUD input uses the on-screen playfield, even while drawing to a
+    /// postprocess target whose viewport origin is local to that texture.
+    pub fn get_touches_in(vp: crate::viewport::Viewport) -> Vec<Touch> {
+        TOUCHES.with(|it| {
+            let guard = it.borrow();
+            let tr = Self::touch_transform_in(vp, false);
+            guard
+                .touches
+                .iter()
+                .cloned()
+                .map(|mut it| {
+                    tr(&mut it);
+                    it
+                })
+                .collect()
+        })
+    }
+
+    pub fn update(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>) {
+        chart.blocked_touches.clear();
+        if res.config.has_mod(Mods::PERFECT_SOUND) && !res.config.practice_active {
+            while let Some((time, sound)) = self.sound_schedule.get(self.sound_cursor) {
+                if *time > res.time {
+                    break;
+                }
+                sound.play_chart_cue(res);
+                self.sound_cursor += 1;
+            }
+        }
+        if res.config.autoplay() {
+            self.auto_play_update(res, chart);
+            return;
+        }
+        let spd = res.config.speed as f64;
+        // 晚按补偿（秒）：晚按一侧额外放宽；默认 0 = 与早按完全对称。
+        let late_leniency = res.config.late_leniency();
+        // 黄 / 红键保护：仅拦截 early 蓝键，且保护音符须至少近 10ms。
+        let drag_protect = res.config.drag_protect;
+        let flick_protect = res.config.flick_protect;
+
+        let uptime = get_uptime();
+
+        let t = res.time;
+        // TODO optimize
+        let mut touches: HashMap<u64, Touch> = {
+            let mut touches = touches();
+            let btn = MouseButton::Left;
+            let id = button_to_id(btn);
+            if is_mouse_button_pressed(btn) {
+                let p = mouse_position();
+                touches.push(Touch {
+                    id,
+                    phase: TouchPhase::Started,
+                    position: vec2(p.0, p.1),
+                    time: f64::NEG_INFINITY,
+                });
+            } else if is_mouse_button_down(btn) {
+                let p = mouse_position();
+                touches.push(Touch {
+                    id,
+                    phase: TouchPhase::Moved,
+                    position: vec2(p.0, p.1),
+                    time: f64::NEG_INFINITY,
+                });
+            } else if is_mouse_button_released(btn) {
+                let p = mouse_position();
+                touches.push(Touch {
+                    id,
+                    phase: TouchPhase::Ended,
+                    position: vec2(p.0, p.1),
+                    time: f64::NEG_INFINITY,
+                });
+            }
+            let tr = Self::touch_transform(res.config.flip_x());
+            touches
+                .into_iter()
+                .map(|mut it| {
+                    tr(&mut it);
+                    (it.id, it)
+                })
+                .collect()
+        };
+        // use native method of removing blocked id when absent in current snapshot
+        self.blocked_finger_ids.retain(|id| touches.contains_key(id));
+        let (events, keys_down, key_delta) = TOUCHES.with(|it| {
+            let guard = it.borrow();
+            let events = guard.touches.clone();
+            if res.config.use_keyboard {
+                (events, guard.keys_down, guard.key_delta)
+            } else {
+                (events, 0, 0)
+            }
+        });
+        self.key_down_count = self.key_down_count.saturating_add_signed(key_delta);
+        let mut event_order = HashMap::new();
+        for (index, event) in events.iter().enumerate() {
+            event_order.entry(event.id).or_insert(index);
+        }
+        {
+            fn to_local(Vec2 { x, y }: Vec2) -> Point {
+                Point::new(x / screen_width() * 2. - 1., y / screen_height() * 2. - 1.)
+            }
+            let delta = (t / spd - self.last_time) / (events.len() + 1) as f64;
+            let mut t = self.last_time;
+            for Touch {
+                id,
+                phase,
+                position: p,
+                time,
+            } in events.into_iter()
+            {
+                t += delta;
+                let t = t as f32;
+                let mut event = Touch {
+                    id,
+                    phase,
+                    position: p,
+                    time,
+                };
+                Self::touch_transform(res.config.flip_x())(&mut event);
+                touch_frame::merge_event(&mut touches, &mut self.blocked_finger_ids, event);
+                let p = to_local(p);
+                match phase {
+                    TouchPhase::Started => {
+                        self.trackers.insert(id, FlickTracker::new(res.dpi, t, p));
+                    }
+                    TouchPhase::Moved | TouchPhase::Stationary => {
+                        if let Some(tracker) = self.trackers.get_mut(&id) {
+                            tracker.push(t, p);
+                        }
+                    }
+                    TouchPhase::Ended => {
+                        self.trackers.remove(&id);
+                    }
+                    TouchPhase::Cancelled => {
+                        self.trackers.remove(&id);
+                    }
+                }
+            }
+        }
+        // ended and cancelled touches are now removable
+        touches.retain(|_, touch| !matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled));
+        let mut touches: Vec<Touch> = touches
+            .into_values()
+            .map(|mut it| {
+                it.time = if it.time.is_infinite() {
+                    f64::NEG_INFINITY
+                } else {
+                    t - (uptime - it.time) * spd
+                };
+                it
+            })
+            .collect();
+        if res.config.judge_algorithm == JudgeAlgorithm::Phigros {
+            touches.sort_by_key(|touch| (event_order.get(&touch.id).copied().unwrap_or(usize::MAX), touch.id));
+        }
+        if res.config.practice_active {
+            // Held touches stay in screen space. Transform the frame-local copy
+            // exactly once, before both zone blocking and note matching.
+            let mut view = res.config.practice.view;
+            if res.config.flip_x() {
+                view.x = -view.x;
+            }
+            for touch in &mut touches {
+                touch.position = view.screen_to_chart(touch.position);
+            }
+        }
+        // Phigros 9th-chapter block areas: a touch that lands inside an active
+        if chart.rpen.as_ref().is_some_and(|r| r.camera.is_some()) {
+            touches.retain_mut(|touch| {
+                let Some(p) = chart.unproject_touch(touch.position, t, res.aspect_ratio) else {
+                    return false;
+                };
+                touch.position = p;
+                true
+            });
+        }
+        // Phigros 9th-chapter block areas: a touch that lands inside an active
+        // zone (`enableTime <= t < disableTime`) is removed from the touch list,
+        // so the notes underneath it are never hit and end up as misses.
+        let rpe_input_prepared = chart.prepare_rpe_input_time(t);
+        if chart.has_block_areas() {
+            if !touches.is_empty() {
+                chart.update_block_input(res, t);
+            }
+            let aspect = res.aspect_ratio;
+            let mut blocked_touch_positions = Vec::new();
+            // blocking persists after leaving the region until the id disappears from the touches
+            touches.retain(|touch| {
+                let p = Vector::new(touch.position.x, -touch.position.y);
+                let inside = !self.blocked_finger_ids.contains(&touch.id) && chart.touch_blocked(p, t, aspect);
+                if finger_blocked(&mut self.blocked_finger_ids, touch.id, TouchPhase::Stationary, inside) {
+                    blocked_touch_positions.push((touch.id, p));
+                    false
+                } else {
+                    true
+                }
+            });
+            chart.blocked_touches = blocked_touch_positions;
+        }
+        // pos[line][touch]
+        let mut pos = Vec::<Vec<Option<Point>>>::with_capacity(chart.lines.len());
+        for id in 0..chart.lines.len() {
+            if !rpe_input_prepared {
+                chart.lines[id].object.set_time(t);
+            }
+            let inv = chart.lines[id].now_transform(res, &chart.lines).try_inverse().unwrap();
+            pos.push(
+                touches
+                    .iter()
+                    .map(|touch| {
+                        let p = touch.position;
+                        let p = inv.transform_point(&Point::new(p.x, -p.y));
+                        fn ok(f: f32) -> bool {
+                            matches!(f.classify(), FpCategory::Zero | FpCategory::Subnormal | FpCategory::Normal)
+                        }
+                        if ok(p.x) && ok(p.y) {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        let time_of = |touch: &Touch| {
+            if touch.time.is_infinite() {
+                t
+            } else {
+                touch.time
+            }
+        };
+        let limits = res.windows;
+        let mut judgements = Vec::new();
+        // 尾判模式：hold 的尾判需要额外结算一次（`(line_id, note_id, 尾判偏移)`）。
+        // 和 `judgements` 分开收集，避免在后面那个循环里再借 `self.notes`。
+        let mut tail_judgements: Vec<(usize, u32, f64)> = Vec::new();
+        if res.config.judge_algorithm == JudgeAlgorithm::Phigros {
+            let engine = self.phigros.get_or_insert_with(|| {
+                let specs = chart
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(line, value)| {
+                        value.notes.iter().enumerate().filter(|(_, n)| !n.fake).map(move |(id, n)| phigros::Spec {
+                            target: (line, id as u32),
+                            time: n.time,
+                            end: if let NoteKind::Hold { end_time, .. } = n.kind {
+                                end_time
+                            } else {
+                                n.time
+                            },
+                            kind: match n.kind {
+                                NoteKind::Click => phigros::Kind::Tap,
+                                NoteKind::Hold { .. } => phigros::Kind::Hold,
+                                NoteKind::Drag => phigros::Kind::Drag,
+                                NoteKind::Flick => phigros::Kind::Flick,
+                            },
+                            skipped: matches!(n.judge, JudgeStatus::Judged),
+                        })
+                    })
+                    .collect();
+                phigros::Engine::new(specs)
+            });
+            // world unit = physical screen height / 10, independent of note size and aspect override.
+            let world_scale = get_viewport().2 as f64 / screen_height() as f64 * 5.;
+            let mut fingers: Vec<_> = touches
+                .iter()
+                .map(|touch| phigros::Finger {
+                    id: touch.id,
+                    started: touch.phase == TouchPhase::Started,
+                    world: [touch.position.x as f64 * world_scale, touch.position.y as f64 * world_scale],
+                    keyboard: false,
+                })
+                .collect();
+            for key in 0..keys_down.max(u32::from(self.key_down_count != 0)) {
+                fingers.push(phigros::Finger {
+                    id: u64::MAX / 2 - key as u64,
+                    started: key < keys_down,
+                    world: [0., 0.],
+                    keyboard: true,
+                });
+            }
+            let (windows, events) = engine.step(&res.config, t, get_frame_time() as f64, res.dpi as f64, &fingers, |(line, id), finger| {
+                if finger >= touches.len() {
+                    return Some((0., 0.));
+                }
+                let p = pos[line][finger]?;
+                let note = &mut chart.lines[line].notes[id as usize];
+                note.object.translation.0.set_time(t);
+                Some((
+                    if res.windows.fullscreen {
+                        0.
+                    } else {
+                        (p.x - note.object.translation.0.now()).abs() as f64 * world_scale / note.judge_area as f64
+                    },
+                    p.y as f64 * world_scale,
+                ))
+            });
+            res.windows = windows;
+            for event in events {
+                let (line, id) = event.target;
+                let head_fx = if matches!(event.action, phigros::Action::Head { .. }) {
+                    chart.lines[line].notes[id as usize].object.set_time(t);
+                    let line = &chart.lines[line];
+                    let note = &line.notes[id as usize];
+                    Some((line.now_transform(res, &chart.lines) * note.object.now(res), note.rotation(line)))
+                } else {
+                    None
+                };
+                let note = &mut chart.lines[line].notes[id as usize];
+                match event.action {
+                    phigros::Action::Head { judgement, offset } => {
+                        let perfect = matches!(judgement, Judgement::Perfect | Judgement::PerfectPlus);
+                        note.hitsound.play(res);
+                        if let Some((matrix, rotation)) = head_fx {
+                            let color = note.fx_color.unwrap_or_else(|| {
+                                res.config.judge_grading.color(
+                                    judgement as usize,
+                                    if perfect {
+                                        res.res_pack.info.fx_perfect()
+                                    } else {
+                                        res.res_pack.info.fx_good()
+                                    },
+                                )
+                            });
+                            res.with_model(matrix, |res| res.emit_at_origin(rotation, color));
+                        }
+                        self.judgements
+                            .borrow_mut()
+                            .push((t, line as u32, id, Err(perfect), offset, Some(judgement)));
+                        self.inner.push_recent(offset, judgement, t);
+                        if res.config.hold_tail_judge {
+                            self.commit(t, judgement, line as u32, id, offset);
+                        }
+                        note.judge = JudgeStatus::Hold(perfect, t, note.time + offset * spd, false, f64::INFINITY, judgement);
+                    }
+                    phigros::Action::Score { judgement, offset } => {
+                        if res.config.hold_tail_judge && matches!(note.kind, NoteKind::Hold { .. }) {
+                            self.inner.push_recent(offset, judgement, t);
+                        }
+                        if let NoteKind::Hold { end_time, .. } = note.kind {
+                            // Keep a successful hold bright and emitting until its real tail.
+                            // The Phigros engine has already committed it and never scores it twice.
+                            if matches!(judgement, Judgement::Miss) || !note.judge.finish_hold_score(t, end_time) {
+                                note.judge = JudgeStatus::Judged;
+                            }
+                        } else {
+                            note.judge = JudgeStatus::Judged;
+                        }
+                        judgements.push((judgement, line, id, Some(note.time + offset * spd)));
+                    }
+                    phigros::Action::EndHold => note.judge = JudgeStatus::Judged,
+                }
+            }
+        } else {
+            // clicks & flicks (the established Phira Pro engine).
+            for (id, touch) in touches.iter().enumerate() {
+                let click = touch.phase == TouchPhase::Started;
+                let flick = matches!(touch.phase, TouchPhase::Moved | TouchPhase::Stationary)
+                    && self.trackers.get_mut(&touch.id).is_some_and(|it| it.flicked);
+                if !(click || flick) {
+                    continue;
+                }
+                let t = time_of(touch);
+                let mut matcher = TouchMatcher::new(click, drag_protect, flick_protect, limits.bad);
+                for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter_mut()).enumerate() {
+                    let Some(pos) = pos[id] else {
+                        continue;
+                    };
+                    for id in &idx[*st..] {
+                        let note = &mut line.notes[*id as usize];
+                        if click && self.click_protected.contains(&(line_id, *id)) {
+                            continue;
+                        }
+                        if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+                            continue;
+                        }
+                        if !click && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
+                            continue;
+                        }
+                        let dt = (note.time - t) / spd;
+                        if dt >= matcher.time_limit(limits.early[3]) {
+                            break;
+                        }
+                        // 晚按（dt < 0）时按配置放宽；默认 0 → 和早按完全对称。
+                        let limits = limits.for_offset(-dt);
+                        let dt = judge_distance(-dt, late_leniency);
+                        let x = &mut note.object.translation.0;
+                        x.set_time(t);
+                        let dist = if limits.fullscreen {
+                            0.
+                        } else {
+                            (x.now() - pos.x).abs() as f64 / note.judge_area as f64
+                        };
+                        if dist > X_DIFF_MAX {
+                            continue;
+                        }
+                        let gate = if matches!(note.kind, NoteKind::Click) {
+                            limits.bad - limits.perfect * (dist - 0.9).max(0.)
+                        } else {
+                            limits.acceptance()
+                        };
+                        if dt > gate {
+                            continue;
+                        }
+                        matcher.consider((line_id, *id), &note.kind, &note.judge, (t - note.time) / spd, dt, dist, limits.acceptance());
+                    }
+                }
+                if let Some(candidate) = matcher.finish() {
+                    let (line_id, id) = candidate.target;
+                    let dt = candidate.dt;
+                    let limits = limits.for_offset(candidate.offset);
+                    let line = &mut chart.lines[line_id];
+                    if candidate.protected {
+                        let note = &mut line.notes[id as usize];
+                        consume_click_protection(&note.kind, &mut self.click_protected, (line_id, id));
+                        continue;
+                    }
+                    if matches!(line.notes[id as usize].kind, NoteKind::Drag) {
+                        continue;
+                    }
+                    if click {
+                        // click & hold
+                        let note = &mut line.notes[id as usize];
+                        if matches!(note.kind, NoteKind::Flick) {
+                            continue; // to next loop
+                        }
+                        if dt <= limits.acceptance() || matches!(note.kind, NoteKind::Hold { .. }) {
+                            let perfect = dt <= limits.perfect;
+                            match note.kind {
+                                NoteKind::Click => {
+                                    note.judge = JudgeStatus::Judged;
+                                    let judgement = judgement_at_distance(dt, &limits, false);
+                                    judgements.push((judgement, line_id, id, Some(t)));
+                                }
+                                NoteKind::Hold { .. } => {
+                                    note.hitsound.play(res);
+                                    self.judgements.borrow_mut().push((
+                                        t,
+                                        line_id as _,
+                                        id,
+                                        Err(perfect),
+                                        (t - note.time) / spd,
+                                        Some(judgement_at_distance(dt, &limits, false)),
+                                    ));
+                                    // 头判的偏移：按下时就进判定条（原来要等按住结束才显示）。
+                                    let head_j = judgement_at_distance(dt, &limits, false);
+                                    self.inner.push_recent((t - note.time) / spd, head_j, t);
+                                    // 尾判模式：头判在按下时立即结算，尾判等松手 / 结尾再结算。
+                                    if res.config.hold_tail_judge {
+                                        self.commit(t, head_j, line_id as _, id, (t - note.time) / spd);
+                                    }
+                                    note.judge = JudgeStatus::Hold(perfect, t, t, false, f64::INFINITY, head_j);
+                                }
+                                _ => unreachable!(),
+                            };
+                        } else {
+                            // prevent extra judgements
+                            if matches!(note.judge, JudgeStatus::NotJudged) {
+                                // keep the note after bad judgement
+                                line.notes[id as usize].judge = JudgeStatus::PreJudge;
+                                judgements.push((Judgement::Bad, line_id, id, None));
+                            }
+                        }
+                    } else {
+                        // flick
+                        line.notes[id as usize].judge = JudgeStatus::PreJudge;
+                        if let Some(tracker) = self.trackers.get_mut(&touch.id) {
+                            tracker.flicked = false;
+                        }
+                    }
+                }
+            }
+            for _ in 0..keys_down {
+                // find the earliest not judged click / hold note
+                if let Some((line_id, id)) = chart
+                    .lines
+                    .iter()
+                    .zip(self.notes.iter())
+                    .enumerate()
+                    .filter_map(|(line_id, (line, (idx, st)))| {
+                        idx[*st..]
+                            .iter()
+                            .cloned()
+                            .find(|id| {
+                                let note = &line.notes[*id as usize];
+                                matches!(note.judge, JudgeStatus::NotJudged) && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. })
+                            })
+                            .map(|id| (line_id, id))
+                    })
+                    .min_by_key(|(line_id, id)| chart.lines[*line_id].notes[*id as usize].time.not_nan())
+                {
+                    let note = &mut chart.lines[line_id].notes[id as usize];
+                    let limits = limits.for_offset((t - note.time) / spd);
+                    let dt = judge_distance((t - note.time) / spd, late_leniency);
+                    if dt
+                        <= if matches!(note.kind, NoteKind::Click) {
+                            limits.bad
+                        } else {
+                            limits.acceptance()
+                        }
+                    {
+                        let perfect = dt <= limits.perfect;
+                        match note.kind {
+                            NoteKind::Click => {
+                                note.judge = JudgeStatus::Judged;
+                                judgements.push((judgement_at_distance(dt, &limits, false), line_id, id, None));
+                            }
+                            NoteKind::Hold { .. } => {
+                                note.hitsound.play(res);
+                                self.judgements.borrow_mut().push((
+                                    t,
+                                    line_id as _,
+                                    id,
+                                    Err(perfect),
+                                    (t - note.time) / spd,
+                                    Some(judgement_at_distance(dt, &limits, false)),
+                                ));
+                                // 头判的偏移：按下时就进判定条（原来要等按住结束才显示）。
+                                let head_j = judgement_at_distance(dt, &limits, false);
+                                self.inner.push_recent((t - note.time) / spd, head_j, t);
+                                // 尾判模式：头判在按下时立即结算，尾判等松手 / 结尾再结算。
+                                if res.config.hold_tail_judge {
+                                    self.commit(t, head_j, line_id as _, id, (t - note.time) / spd);
+                                }
+                                note.judge = JudgeStatus::Hold(perfect, t, t, false, f64::INFINITY, head_j);
+                            }
+                            _ => unreachable!(),
+                        };
+                    }
+                } else {
+                    break;
+                }
+            }
+            for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter()).enumerate() {
+                line.object.set_time(t);
+                for id in &idx[*st..] {
+                    let note = &mut line.notes[*id as usize];
+                    if let NoteKind::Hold { end_time, .. } = &note.kind {
+                        if res.config.hold_tail_judge {
+                            // 尾判（mania 风格）：头判在按下时已结算，这里只跟踪「松手时刻」，
+                            // 到结尾时刻再按松手早晚结算尾判（见下面的 `tail_judgements`）。
+                            if let JudgeStatus::Hold(_, _, _, _, ref mut up_time, _) = note.judge {
+                                let x = &mut note.object.translation.0;
+                                x.set_time(t);
+                                let x = x.now();
+                                let on_note = self.key_down_count != 0
+                                    || pos.iter().any(|it| {
+                                        it.is_some_and(|it| limits.fullscreen || (it.x - x).abs() as f64 / note.judge_area as f64 <= X_DIFF_MAX)
+                                    });
+                                if on_note {
+                                    *up_time = f64::INFINITY;
+                                } else {
+                                    if up_time.is_infinite() {
+                                        *up_time = t;
+                                    }
+                                    // 松手位置离结尾还远（超出 bad 窗）→ 尾判直接 Miss。
+                                    if t > *up_time + UP_TOLERANCE && (*end_time - t) / spd > limits.early[3] {
+                                        note.judge = JudgeStatus::Judged;
+                                        judgements.push((Judgement::Miss, line_id, *id, None));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        if let JudgeStatus::Hold(_, _, _, ref mut pre_judge, ref mut up_time, _) = note.judge {
+                            if (*end_time - t) / spd <= limits.early[3] {
+                                *pre_judge = true;
+                                continue;
+                            }
+                            let x = &mut note.object.translation.0;
+                            x.set_time(t);
+                            let x = x.now();
+                            if self.key_down_count == 0
+                                && !pos.iter().any(|it| {
+                                    it.is_some_and(|it| limits.fullscreen || (it.x - x).abs() as f64 / note.judge_area as f64 <= X_DIFF_MAX)
+                                })
+                            {
+                                if t > *up_time + UP_TOLERANCE {
+                                    note.judge = JudgeStatus::Judged;
+                                    judgements.push((Judgement::Miss, line_id, *id, None));
+                                } else if up_time.is_infinite() {
+                                    *up_time = t;
+                                }
+                            } else {
+                                *up_time = f64::INFINITY;
+                            }
+                            continue;
+                        }
+                    }
+                    if !matches!(note.judge, JudgeStatus::NotJudged) {
+                        continue;
+                    }
+                    // process miss
+                    let dt = (t - note.time) / spd;
+                    if dt > limits.late[3] + late_leniency {
+                        note.judge = JudgeStatus::Judged;
+                        judgements.push((Judgement::Miss, line_id, *id, None));
+                        if res.config.hold_tail_judge && matches!(note.kind, NoteKind::Hold { .. }) {
+                            // 尾判模式下 hold 头尾各算一次
+                            judgements.push((Judgement::Miss, line_id, *id, None));
+                        }
+                        continue;
+                    }
+                    if -dt > limits.early[3] {
+                        break;
+                    }
+                    if !matches!(note.kind, NoteKind::Drag) && (self.key_down_count == 0 || !matches!(note.kind, NoteKind::Flick)) {
+                        continue;
+                    }
+                    let limits = limits.for_offset(dt);
+                    let dt = judge_distance(dt, late_leniency);
+                    let x = &mut note.object.translation.0;
+                    x.set_time(t);
+                    let x = x.now();
+                    if self.key_down_count != 0
+                        || pos.iter().any(|it| {
+                            it.is_some_and(|it| {
+                                let dx = if limits.fullscreen {
+                                    0.
+                                } else {
+                                    (it.x - x).abs() as f64 / note.judge_area as f64
+                                };
+                                dx <= X_DIFF_MAX && dt <= (limits.bad - limits.perfect * (dx - 0.9).max(0.))
+                            })
+                        })
+                    {
+                        note.judge = JudgeStatus::PreJudge;
+                    }
+                }
+            }
+            // process pre-judge
+            for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter()).enumerate() {
+                line.object.set_time(t);
+                for id in &idx[*st..] {
+                    let note = &mut line.notes[*id as usize];
+                    // 尾判模式：按松手时刻相对结尾的早晚结算尾判（头判已在按下时结算）。
+                    if res.config.hold_tail_judge {
+                        if let JudgeStatus::Hold(_, _, _, _, up, _) = note.judge {
+                            if let NoteKind::Hold { end_time, .. } = note.kind {
+                                if end_time <= t {
+                                    note.judge = JudgeStatus::Judged;
+                                    let off = if up.is_infinite() { 0. } else { (up - end_time) / spd };
+                                    tail_judgements.push((line_id, *id, off));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let JudgeStatus::Hold(_, _, diff, true, _, _) = note.judge {
+                        if let NoteKind::Hold { end_time, .. } = &note.kind {
+                            if *end_time <= t {
+                                note.judge = JudgeStatus::Judged;
+                                let head_side = limits.for_offset((diff - note.time) / spd);
+                                let judgement = judgement_at_distance(judge_distance((diff - note.time) / spd, late_leniency), &head_side, false);
+                                judgements.push((judgement, line_id, *id, Some(diff)));
+                                continue;
+                            }
+                        }
+                    }
+                    // TODO adjust
+                    let ghost_t = t + limits.acceptance();
+                    if matches!(note.kind, NoteKind::Click) {
+                        if ghost_t < note.time {
+                            break;
+                        }
+                    } else if t < note.time {
+                        // `idx` 按时间有序：遇到未来音符后，后面全是未来音符，直接 break 退出即可。
+                        // （原来是 `continue`，会在**每帧**把该线从 `st` 到结尾的**全部**音符扫一遍，
+                        // 非 Click 音符极多的谱面（Flick/Drag 观赏谱）会因此每帧扫描数百万个音符而卡死。）
+                        break;
+                    }
+                    if matches!(note.judge, JudgeStatus::PreJudge) {
+                        let diff = if let JudgeStatus::Hold(_, _, diff, _, _, _) = note.judge {
+                            Some(diff)
+                        } else {
+                            None
+                        };
+                        note.judge = JudgeStatus::Judged;
+                        if !matches!(note.kind, NoteKind::Click) {
+                            let judgement =
+                                if diff.is_some_and(|d| (d - note.time).abs() / spd <= limits.for_offset((d - note.time) / spd).perfect_plus) {
+                                    Judgement::PerfectPlus
+                                } else {
+                                    Judgement::Perfect
+                                };
+                            judgements.push((judgement, line_id, *id, diff));
+                        }
+                    }
+                }
+            }
+        }
+        for (judgement, line_id, id, diff) in judgements {
+            let judgement = if res.config.judge_grading.mania && matches!(judgement, Judgement::Bad) {
+                Judgement::Miss
+            } else {
+                judgement
+            };
+            let line = &mut chart.lines[line_id];
+            let note = &mut line.notes[id as usize];
+            if res.config.judge_grading.mania && matches!(judgement, Judgement::Miss) {
+                note.judge = JudgeStatus::Judged;
+            }
+            line.object.set_time(t);
+            note.object.set_time(t);
+            let line = &chart.lines[line_id];
+            let note = &line.notes[id as usize];
+            let line_tr = line.now_transform(res, &chart.lines);
+            let offset = if matches!(judgement, Judgement::Miss) {
+                0.25
+            } else if matches!(note.kind, NoteKind::Drag | NoteKind::Flick) {
+                0.
+            } else {
+                (diff.unwrap_or(t) - note.time) / spd
+            };
+            // 拖拽/滑动的偏移是补齐出来的合成值，不进判定条；
+            // hold 的头判偏移在按下时已经进过判定条了，这里不再重复。
+            if !matches!(note.kind, NoteKind::Drag | NoteKind::Flick | NoteKind::Hold { .. }) {
+                self.inner.push_recent(offset, judgement, t);
+            }
+            self.commit(t, judgement, line_id as _, id, offset);
+            if matches!(note.kind, NoteKind::Hold { .. }) {
+                continue;
+            }
+            if match judgement {
+                // Perfect+ 与 P 都算命中：都要出打击特效与音效。
+                // （漏掉 `PerfectPlus` 会让Perfect+ 以及自动判定的拖拽 / 滑动音符完全没有特效和音效，
+                // 多押时几路按键的时间戳略有差异、常常一个Perfect+ 一个不是，看起来就像「只渲染了一个」。）
+                Judgement::Perfect | Judgement::PerfectPlus => {
+                    res.with_model(line_tr * note.object.now(res), |res| {
+                        res.emit_at_origin(
+                            note.rotation(line),
+                            note.fx_color
+                                .unwrap_or_else(|| res.config.judge_grading.color(judgement as usize, res.res_pack.info.fx_perfect())),
+                        )
+                    });
+                    true
+                }
+                Judgement::Good | Judgement::Great | Judgement::Ok | Judgement::Meh => {
+                    res.with_model(line_tr * note.object.now(res), |res| {
+                        res.emit_at_origin(
+                            note.rotation(line),
+                            note.fx_color
+                                .unwrap_or_else(|| res.config.judge_grading.color(judgement as usize, res.res_pack.info.fx_good())),
+                        )
+                    });
+                    true
+                }
+                Judgement::Bad => {
+                    if !matches!(note.kind, NoteKind::Hold { .. }) {
+                        bad_notes.push(BadNote {
+                            time: t,
+                            kind: note.kind.clone(),
+                            matrix: {
+                                let mut mat = line_tr;
+                                if !note.above {
+                                    mat.append_nonuniform_scaling_mut(&Vector::new(1., -1.));
+                                }
+                                let incline_sin = line.incline.now_opt().map(|it| it.to_radians().sin()).unwrap_or_default();
+                                mat *= note.now_transform(
+                                    res,
+                                    &line.ctrl_obj.borrow_mut(),
+                                    ((note.height - line.height.now() as f64) / res.aspect_ratio as f64 * note.speed * res.config.flow_speed as f64)
+                                        as f32,
+                                    incline_sin,
+                                );
+                                mat
+                            },
+                        });
+                    }
+                    false
+                }
+                _ => false,
+            } {
+                note.hitsound.play(res);
+            }
+        }
+        for (line, (idx, st)) in chart.lines.iter().zip(self.notes.iter_mut()) {
+            while idx
+                .get(*st)
+                .is_some_and(|id| matches!(line.notes[*id as usize].judge, JudgeStatus::Judged))
+            {
+                *st += 1;
+            }
+        }
+        // 尾判模式：hold 的尾判统一在这里结算——按松手时刻相对结尾的早晚定档。
+        for (line_id, id, off) in tail_judgements {
+            let j = judgement_of_offset(off, &limits);
+            self.inner.push_recent(off, j, t);
+            self.commit(t, j, line_id as _, id, off);
+        }
+        self.last_time = t / spd;
+    }
+
+    fn auto_play_update(&mut self, res: &mut Resource, chart: &mut Chart) {
+        let t = res.time;
+        let spd = res.config.speed as f64;
+        let mut judgements = Vec::new();
+        for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter_mut()).enumerate() {
+            for id in &idx[*st..] {
+                let note = &mut line.notes[*id as usize];
+                if let JudgeStatus::Hold(..) = note.judge {
+                    if let NoteKind::Hold { end_time, .. } = note.kind {
+                        if t >= end_time {
+                            note.judge = JudgeStatus::Judged;
+                            judgements.push((line_id, *id));
+                            continue;
+                        }
+                    }
+                }
+                if !matches!(note.judge, JudgeStatus::NotJudged) {
+                    continue;
+                }
+                if note.time > t {
+                    break;
+                }
+                note.judge = if matches!(note.kind, NoteKind::Hold { .. }) {
+                    note.hitsound.play(res);
+                    self.judgements
+                        .borrow_mut()
+                        .push((t, line_id as _, *id, Err(true), 0., Some(Judgement::PerfectPlus)));
+                    JudgeStatus::Hold(
+                        true,
+                        t,
+                        (t - note.time) / spd,
+                        false,
+                        f64::INFINITY,
+                        if res.config.judge_grading.perfect_plus {
+                            Judgement::PerfectPlus
+                        } else {
+                            Judgement::Perfect
+                        },
+                    )
+                } else {
+                    judgements.push((line_id, *id));
+                    JudgeStatus::Judged
+                };
+            }
+            while idx
+                .get(*st)
+                .is_some_and(|id| matches!(line.notes[*id as usize].judge, JudgeStatus::Judged))
+            {
+                *st += 1;
+            }
+        }
+        for (line_id, id) in judgements.into_iter() {
+            self.commit(t, Judgement::PerfectPlus, line_id as _, id, 0.);
+            // 尾判模式：hold 头尾各算一次。
+            if res.config.hold_tail_judge && matches!(chart.lines[line_id].notes[id as usize].kind, NoteKind::Hold { .. }) {
+                self.commit(t, Judgement::PerfectPlus, line_id as _, id, 0.);
+            }
+            let (note_transform, note_hitsound) = {
+                let line = &mut chart.lines[line_id];
+                let note = &mut line.notes[id as usize];
+                let nt = if matches!(note.kind, NoteKind::Hold { .. }) { t } else { note.time };
+                line.object.set_time(nt);
+                note.object.set_time(nt);
+                (note.object.now(res), note.hitsound.clone())
+            };
+            let line = &chart.lines[line_id];
+            res.with_model(line.now_transform(res, &chart.lines) * note_transform, |res| {
+                res.emit_at_origin(
+                    line.notes[id as usize].rotation(line),
+                    line.notes[id as usize].fx_color.unwrap_or_else(|| {
+                        res.config
+                            .judge_grading
+                            .color(if res.config.judge_grading.perfect_plus { 4 } else { 0 }, res.res_pack.info.fx_perfect())
+                    }),
+                )
+            });
+            if !matches!(chart.lines[line_id].notes[id as usize].kind, NoteKind::Hold { .. }) {
+                note_hitsound.play(res);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn result(&self, no_combo_score: bool) -> PlayResult {
+        self.inner.result(no_combo_score)
+    }
+
+    #[inline]
+    pub fn combo(&self) -> u32 {
+        self.inner.combo()
+    }
+    pub fn perfect_combo(&self) -> u32 {
+        self.inner.perfect_combo()
+    }
+
+    #[inline]
+    pub fn counts(&self) -> [u32; 8] {
+        self.inner.counts()
+    }
+
+    pub fn recent_hits(&self) -> &[RecentHit] {
+        self.inner.recent_hits()
+    }
+
+    pub fn hp(&self) -> f32 {
+        self.inner.hp()
+    }
+
+    pub fn set_hp_amount(&mut self, amount: f32) {
+        self.inner.set_hp_amount(amount);
+    }
+
+    pub fn set_hp_scale(&mut self, scale: f32) {
+        self.inner.set_hp_scale(scale);
+    }
+}
+
+struct Handler {
+    status: TouchStatus,
+    wheel: (f32, f32),
+}
+impl Handler {
+    fn finalize(&mut self) {
+        if is_mouse_button_down(MouseButton::Left) {
+            self.status.touches.push(Touch {
+                id: button_to_id(MouseButton::Left),
+                phase: TouchPhase::Moved,
+                position: mouse_position().into(),
+                time: f64::NEG_INFINITY,
+            });
+        }
+    }
+}
+
+fn button_to_id(button: MouseButton) -> u64 {
+    u64::MAX
+        - match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+            MouseButton::Unknown => 3,
+        }
+}
+
+impl EventHandler for Handler {
+    fn update(&mut self, _: &mut miniquad::Context) {}
+    fn draw(&mut self, _: &mut miniquad::Context) {}
+    fn touch_event(&mut self, _: &mut miniquad::Context, phase: miniquad::TouchPhase, id: u64, x: f32, y: f32, time: f64) {
+        self.status.touches.push(Touch {
+            id,
+            phase: phase.into(),
+            position: vec2(x, y),
+            time,
+        });
+    }
+
+    fn mouse_wheel_event(&mut self, _ctx: &mut miniquad::Context, x: f32, y: f32) {
+        self.wheel.0 += x;
+        self.wheel.1 += y;
+    }
+
+    fn mouse_button_down_event(&mut self, _ctx: &mut miniquad::Context, button: MouseButton, x: f32, y: f32) {
+        self.status.touches.push(Touch {
+            id: button_to_id(button),
+            phase: TouchPhase::Started,
+            position: vec2(x, y),
+            time: f64::NEG_INFINITY,
+        });
+    }
+
+    fn mouse_button_up_event(&mut self, _ctx: &mut miniquad::Context, button: MouseButton, x: f32, y: f32) {
+        self.status.touches.push(Touch {
+            id: button_to_id(button),
+            phase: TouchPhase::Ended,
+            position: vec2(x, y),
+            time: f64::NEG_INFINITY,
+        });
+    }
+
+    fn key_down_event(&mut self, _ctx: &mut miniquad::Context, _keycode: KeyCode, _keymods: miniquad::KeyMods, repeat: bool) {
+        if !repeat {
+            self.status.key_delta += 1;
+            self.status.keys_down += 1;
+        }
+    }
+
+    fn key_up_event(&mut self, _ctx: &mut miniquad::Context, _keycode: KeyCode, _keymods: miniquad::KeyMods) {
+        self.status.key_delta -= 1;
+    }
+}
+
+#[derive(Default)]
+pub struct PlayResult {
+    pub grading: crate::config::JudgeGrading,
+    pub score: u32,
+    pub accuracy: f64,
+    pub max_combo: u32,
+    pub num_of_notes: u32,
+    pub counts: [u32; 8],
+    pub early: u32,
+    pub late: u32,
+    /// Score-protocol RMS timing error (seconds), including 250ms misses.
+    pub std: f32,
+    /// 本局所有有效命中偏差的平均值（秒），负数偏早、正数偏晚。
+    pub mean: f32,
+    /// 本局所有有效命中的偏移（秒），供结算界面绘制偏差分布直方图。
+    pub offsets: Vec<f64>,
+    /// 判定时间误差分布（-HIST_MAX_MS .. +HIST_MAX_MS，共 HIST_BUCKETS 个桶）。
+    pub hist: [u32; HIST_BUCKETS],
+    pub early_kind: [u32; 8],
+    pub late_kind: [u32; 8],
+}
+
+impl PlayResult {
+    pub fn displayed_score(&self, theoretical: bool) -> u32 {
+        score_for_display(self.score, self.counts[Judgement::PerfectPlus as usize], theoretical && self.grading.perfect_plus)
+    }
+}
+
+fn score_for_display(score: u32, perfect_plus: u32, theoretical: bool) -> u32 {
+    score.saturating_add(if theoretical { perfect_plus } else { 0 })
+}
+
+pub fn icon_index(score: u32, full_combo: bool) -> usize {
+    match (score, full_combo) {
+        (1000000, _) => 7,
+        (_, true) => 6,
+        (x, _) if x < 700000 => 0,
+        (x, _) if x < 820000 => 1,
+        (x, _) if x < 880000 => 2,
+        (x, _) if x < 920000 => 3,
+        (x, _) if x < 960000 => 4,
+        _ => 5,
+    }
+}
